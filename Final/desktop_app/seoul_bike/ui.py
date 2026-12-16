@@ -1,25 +1,33 @@
-"""Dark desktop UI for Seoul Bike statistics and model comparison."""
+"""Dark desktop UI: statistics (UC1-UC4), forecast (UC5), model comparison (UC6),
+CSV export (UC7) and weather simulation (UC8)."""
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QPalette
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+    QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QMainWindow, QMessageBox, QPushButton, QScrollArea,
     QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
+import pandas as pd
 from matplotlib import dates as mdates
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator, StrMethodFormatter
 
 from seoul_bike.data import BikeDataError, find_default_dataset, load_bike_data
+from seoul_bike.forecast import (
+    CLOUD_FILE, HORIZONS, WEATHER_INPUTS, add_cloud_cover, available_models,
+    day_weather, fetch_weather_forecast, future_forecast, load_cloud_cover, run_simulation,
+    simulation_days, train_forecast_models,
+)
 from seoul_bike.model_comparison import (
     BASELINE, DURATIONS, HYBRID, MODELS, OBSERVED,
     evaluate_interval, fit_and_predict, prepare_comparison,
 )
 from seoul_bike.statistics import (
     annual_selections, annual_statistics, monthly_selections, monthly_statistics,
+    seasonal_statistics, weekly_selections, weekly_statistics,
 )
 
 # Explicit colors: the whole interface remains readable with Windows light OR dark mode.
@@ -46,8 +54,8 @@ QTabBar::tab {{
     border: 1px solid {BORDER};
     border-bottom: 0;
     border-top-left-radius: 8px; border-top-right-radius: 8px;
-    min-width: 175px; min-height: 23px;
-    padding: 11px 20px; margin-right: 5px;
+    min-height: 23px;
+    padding: 10px 14px; margin-right: 4px;
 }}
 QTabBar::tab:selected {{
     background: {SURFACE_ALT}; color: {TEXT};
@@ -85,6 +93,18 @@ QPushButton {{
 }}
 QPushButton:hover {{ background: #3075b4; }}
 QPushButton:pressed {{ background: #16466e; }}
+QPushButton:disabled {{ background: #1d3047; color: {MUTED}; border: 1px solid {BORDER}; }}
+QDoubleSpinBox {{
+    background: {SURFACE_ALT}; color: {TEXT};
+    border: 1px solid {BORDER}; border-radius: 7px; padding: 6px 8px;
+}}
+QTableWidget {{
+    background: {SURFACE}; color: {TEXT}; gridline-color: {BORDER};
+    border: 1px solid {BORDER}; border-radius: 7px;
+}}
+QHeaderView::section {{
+    background: {SURFACE_ALT}; color: {MUTED}; border: 0; padding: 6px;
+}}
 QMenuBar, QMenu, QStatusBar {{
     background: {SURFACE}; color: {TEXT};
 }}
@@ -196,7 +216,8 @@ class ChartPanel(FigureCanvasQTAgg):
             self._hover_note.set_visible(False)
         self.draw_idle()
 
-    def bar_chart(self, labels: list[str], values, title: str, x_label: str):
+    def bar_chart(self, labels: list[str], values, title: str, x_label: str,
+                  y_label: str = "Number of rentals", highlight: int | None = None):
         ax = self.axes
         ax.clear()
         ax.set_facecolor(SURFACE)
@@ -206,10 +227,14 @@ class ChartPanel(FigureCanvasQTAgg):
         self._hover_index = None
         self._selected_index = None
         positions = list(range(len(self._labels)))
-        self._bars = list(ax.bar(positions, self._values, color=BAR, width=0.72, zorder=3))
+        colors = [BAR] * len(positions)
+        if highlight is not None:
+            colors[highlight] = "#fbbf24"
+        # NaN values (days without observations) are simply not drawn: missing, not zero.
+        self._bars = list(ax.bar(positions, self._values, color=colors, width=0.72, zorder=3))
 
         ax.set_xticks(positions, self._labels, rotation=40, ha="right")
-        ax.set_ylabel("Number of rentals", color=MUTED, labelpad=8)
+        ax.set_ylabel(y_label, color=MUTED, labelpad=8)
         ax.set_xlabel(x_label, color=MUTED, labelpad=10)
         ax.set_title(title, fontsize=14, weight="bold", color=TEXT, pad=15)
         ax.grid(axis="y", color=GRID, alpha=0.75, linewidth=0.8, zorder=0)
@@ -220,7 +245,7 @@ class ChartPanel(FigureCanvasQTAgg):
             spine.set_visible(False)
 
         # Headroom makes the value bubble readable even over the tallest bar.
-        maximum = max((value for value in self._values if value >= 0), default=0)
+        maximum = max((value for value in self._values if value >= 0), default=0)  # skips NaN
         ax.set_ylim(0, max(1, maximum * 1.22))
 
         # ax.clear() removes earlier annotations: recreate both on the new axes.
@@ -230,7 +255,7 @@ class ChartPanel(FigureCanvasQTAgg):
 
 
 class SummaryPanel(QFrame):
-    def __init__(self):
+    def __init__(self, names=("Total rentals", "Average rentals / hour", "Busiest period", "Recorded hours")):
         super().__init__()
         self.setObjectName("SummaryPanel")
         layout = QGridLayout(self)
@@ -238,7 +263,6 @@ class SummaryPanel(QFrame):
         layout.setHorizontalSpacing(24)
         layout.setVerticalSpacing(12)
         self.fields: dict[str, QLabel] = {}
-        names = ["Total rentals", "Average rentals / hour", "Busiest period", "Recorded hours"]
         for col, key in enumerate(names):
             column = QVBoxLayout()
             column.setSpacing(5)
@@ -261,37 +285,105 @@ class SummaryPanel(QFrame):
         self.fields["Recorded hours"].setText(f"{hours:,}")
 
 
+def fill_table(table: QTableWidget, frame: pd.DataFrame, index_label: str, bold_row: int | None = None):
+    """Show a DataFrame (index as first column) in a read-only QTableWidget."""
+    table.clear()
+    table.setRowCount(len(frame))
+    table.setColumnCount(len(frame.columns) + 1)
+    table.setHorizontalHeaderLabels([index_label, *frame.columns])
+    for row, (key, values) in enumerate(frame.iterrows()):
+        cells = [key.strftime("%Y-%m-%d %H:%M") if isinstance(key, pd.Timestamp) else str(key)]
+        for value in values:
+            if isinstance(value, float):
+                cells.append("—" if pd.isna(value) else f"{value:,.1f}")
+            elif isinstance(value, int):
+                cells.append(f"{value:,}")
+            else:
+                cells.append(str(value))
+        for column, text in enumerate(cells):
+            item = QTableWidgetItem(text)
+            if row == bold_row:
+                item.setForeground(QColor("#61e1b5"))
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
+            table.setItem(row, column, item)
+
+
+def make_table() -> QTableWidget:
+    table = QTableWidget()
+    table.verticalHeader().hide()
+    table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+    table.setEditTriggers(QTableWidget.NoEditTriggers)
+    table.setSelectionMode(QTableWidget.NoSelection)
+    return table
+
+
+def export_csv(parent: QWidget, frame: pd.DataFrame | None, default_name: str):
+    """UC7: save the currently displayed result table with a file-save dialog."""
+    if frame is None or frame.empty:
+        QMessageBox.information(parent, "Export CSV", "There is no result to export yet.")
+        return
+    filename, _ = QFileDialog.getSaveFileName(
+        parent, "Export CSV", str(Path.home() / default_name), "CSV files (*.csv)")
+    if not filename:
+        return
+    try:
+        # utf-8-sig so that Excel shows the degree sign correctly
+        frame.to_csv(filename, encoding="utf-8-sig")
+    except OSError as exc:
+        QMessageBox.critical(parent, "Export failed", str(exc))
+        return
+    QMessageBox.information(parent, "Export CSV", f"Saved {len(frame)} rows to\n{filename}")
+
+
+def scroll_page(widget: QWidget, title: str, subtitle: str) -> QVBoxLayout:
+    """Create the scrollable page used by every tab and return its layout."""
+    outer = QVBoxLayout(widget)
+    outer.setContentsMargins(0, 0, 0, 0)
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    outer.addWidget(scroll)
+    content = QWidget()
+    content.setObjectName("StatisticsContent")
+    scroll.setWidget(content)
+    layout = QVBoxLayout(content)
+    layout.setContentsMargins(18, 19, 18, 18)
+    layout.setSpacing(13)
+    title_label = QLabel(title)
+    title_label.setObjectName("SectionTitle")
+    subtitle_label = QLabel(subtitle)
+    subtitle_label.setObjectName("SectionSubtitle")
+    subtitle_label.setWordWrap(True)
+    layout.addWidget(title_label)
+    layout.addWidget(subtitle_label)
+    return layout
+
+
 class StatisticsTab(QWidget):
+    """UC1 annual, UC2 monthly, UC3 weekly and UC4 seasonal statistics."""
+
+    TITLES = {
+        "annual": ("Annual rental statistics", "Select year or full period:"),
+        "monthly": ("Monthly rental statistics", "Select year and month:"),
+        "weekly": ("Weekly rental statistics (Monday–Sunday)", "Select ISO week:"),
+        "seasonal": ("Seasonal comparison", "Highlight season:"),
+    }
+
     def __init__(self, kind: str, parent=None):
         super().__init__(parent)
         self.kind = kind
         self.data = None
+        self.table_data = None  # what Export CSV saves
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        outer.addWidget(scroll)
-
-        content = QWidget()
-        content.setObjectName("StatisticsContent")
-        scroll.setWidget(content)
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(18, 19, 18, 18)
-        layout.setSpacing(13)
-
-        title = QLabel("Annual rental statistics" if kind == "annual" else "Monthly rental statistics")
-        title.setObjectName("SectionTitle")
-        subtitle = QLabel("Explore observed citywide bike rental demand in Seoul.")
-        subtitle.setObjectName("SectionSubtitle")
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
+        title, heading_text = self.TITLES[kind]
+        layout = scroll_page(self, title, "Explore observed citywide bike rental demand in Seoul.")
 
         controls = QHBoxLayout()
         controls.setSpacing(12)
-        heading = QLabel("Select year or full period:" if kind == "annual" else "Select year and month:")
+        heading = QLabel(heading_text)
         heading.setObjectName("FieldLabel")
         self.selector = QComboBox()
         self.selector.setMinimumWidth(215)
@@ -302,6 +394,10 @@ class StatisticsTab(QWidget):
         refresh_button = QPushButton("Refresh chart")
         refresh_button.clicked.connect(self.refresh)
         controls.addWidget(refresh_button)
+        self.export_button = QPushButton("Export CSV")
+        self.export_button.clicked.connect(
+            lambda: export_csv(self, self.table_data, f"seoul_{self.kind}_statistics.csv"))
+        controls.addWidget(self.export_button)
         layout.addLayout(controls)
 
         self.summary = SummaryPanel()
@@ -315,6 +411,12 @@ class StatisticsTab(QWidget):
         layout.addWidget(self.chart, stretch=1)
         layout.setStretchFactor(self.chart, 1)
 
+        # Only the seasonal comparison has a table (UC4 output).
+        self.table = make_table()
+        self.table.setFixedHeight(170)
+        self.table.setVisible(kind == "seasonal")
+        layout.addWidget(self.table)
+
     def set_data(self, data):
         self.data = data
         self.selector.blockSignals(True)
@@ -322,11 +424,18 @@ class StatisticsTab(QWidget):
         if self.kind == "annual":
             for label, key in annual_selections(data):
                 self.selector.addItem(label, key)
-        else:
+        elif self.kind == "monthly":
             for month in monthly_selections(data):
                 self.selector.addItem(month, month)
-            if self.selector.count():
-                self.selector.setCurrentIndex(self.selector.count() - 1)
+        elif self.kind == "weekly":
+            for label, key in weekly_selections(data):
+                self.selector.addItem(label, key)
+        else:
+            self.selector.addItem("All seasons (highest demand)", None)
+            for season in seasonal_statistics(data).index:
+                self.selector.addItem(season, season)
+        if self.kind in ("monthly", "weekly") and self.selector.count():
+            self.selector.setCurrentIndex(self.selector.count() - 1)
         self.selector.blockSignals(False)
         self.refresh()
 
@@ -340,19 +449,54 @@ class StatisticsTab(QWidget):
             self.chart.bar_chart(labels, result.monthly_totals.to_numpy(),
                                  "Monthly rental totals for selected period", "Observed month")
             peak = f"{result.busiest_month} ({result.busiest_month_rentals:,.0f})"
-            coverage = (f"Observed: {result.first_timestamp:%Y-%m-%d %H:%M} to "
-                        f"{result.last_timestamp:%Y-%m-%d %H:%M}. {result.coverage_note}")
-        else:
+            start, end = result.first_timestamp, result.last_timestamp
+            self.table_data = result.monthly_totals.rename("Total rentals").to_frame()
+            self.table_data.index = self.table_data.index.astype(str).rename("Month")
+        elif self.kind == "monthly":
             result = monthly_statistics(self.data, value)
             labels = [x.strftime("%d %b") for x in result.daily_totals.index]
             self.chart.bar_chart(labels, result.daily_totals.to_numpy(),
                                  f"Daily rental totals — {result.month}", "Observed day")
             peak = f"{result.busiest_day} ({result.busiest_day_rentals:,.0f})"
-            coverage = (f"Observed: {result.first_timestamp:%Y-%m-%d %H:%M} to "
-                        f"{result.last_timestamp:%Y-%m-%d %H:%M}. {result.coverage_note}")
+            start, end = result.first_timestamp, result.last_timestamp
+            self.table_data = result.daily_totals.rename("Total rentals").to_frame()
+            self.table_data.index = self.table_data.index.date
+            self.table_data.index.name = "Date"
+        elif self.kind == "weekly":
+            result = weekly_statistics(self.data, value)
+            labels = [x.strftime("%a %d %b") + ("\n(no data)" if pd.isna(v) else "")
+                      for x, v in result.daily_totals.items()]
+            self.chart.bar_chart(labels, result.daily_totals.to_numpy(),
+                                 f"Daily rental totals — week of {result.week_start:%Y-%m-%d}", "Day")
+            peak = f"{result.busiest_day} ({result.busiest_day_rentals:,.0f})"
+            start, end = result.week_start, result.week_end
+            self.table_data = result.daily_totals.rename("Total rentals").to_frame()
+            self.table_data.index = self.table_data.index.date
+            self.table_data.index.name = "Date"
+        else:
+            self._refresh_seasonal(value)
+            return
         self.summary.update_stats(total=result.total_rentals, average=result.mean_hourly_rentals,
                                   peak=peak, hours=result.covered_hours)
-        self.description.setText(coverage)
+        self.description.setText(f"Period: {start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M}. "
+                                 f"{result.coverage_note}")
+
+    def _refresh_seasonal(self, season):
+        table = seasonal_statistics(self.data)
+        best = table["Average rentals / hour"].idxmax()
+        shown = season or best
+        position = list(table.index).index(shown)
+        self.chart.bar_chart(list(table.index), table["Average rentals / hour"].to_numpy(),
+                             "Average rentals per observed hour by season", "Season",
+                             y_label="Rentals per hour", highlight=position)
+        row = table.loc[shown]
+        self.summary.update_stats(total=row["Total rentals"], average=row["Average rentals / hour"],
+                                  peak=f"{best} (highest average)", hours=int(row["Observed hours"]))
+        self.description.setText(
+            f"Showing {shown}. Seasons are compared by average rentals per observed hour, "
+            "because the number of observed hours differs between seasons.")
+        fill_table(self.table, table, "Season", bold_row=list(table.index).index(best))
+        self.table_data = table
 
 
 class ComparisonChart(FigureCanvasQTAgg):
@@ -436,18 +580,22 @@ class ComparisonChart(FigureCanvasQTAgg):
         self.draw_idle()
 
 
-class ComparisonWorker(QThread):
+class Worker(QThread):
+    """Run a slow function (model training, API download) without freezing the window.
+
+    The function gets one argument: a progress callback that takes a status text.
+    """
     progress = Signal(str)
     completed = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, data, parent):
+    def __init__(self, function, parent):
         super().__init__(parent)
-        self.data = data
+        self.function = function
 
     def run(self):
         try:
-            result = fit_and_predict(self.data, self.progress.emit)
+            result = self.function(self.progress.emit)
         except Exception as exc:
             self.failed.emit(str(exc) or type(exc).__name__)
         else:
@@ -462,31 +610,13 @@ class ModelComparisonTab(QWidget):
         self.data = None
         self.predictions = None
         self.worker = None
+        self.result = None
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        outer.addWidget(scroll)
-        content = QWidget()
-        content.setObjectName("StatisticsContent")
-        scroll.setWidget(content)
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(18, 19, 18, 18)
-        layout.setSpacing(13)
-
-        title = QLabel("Compare historical rental predictions")
-        title.setObjectName("SectionTitle")
-        layout.addWidget(title)
-        subtitle = QLabel(
+        layout = scroll_page(
+            self, "Compare historical rental predictions",
             "Held-out period: 15–28 October 2018. Each hour uses the weather recorded for that hour "
             "(perfect weather forecast assumption). Lagged rentals use observations already available "
-            "at prediction time."
-        )
-        subtitle.setObjectName("SectionSubtitle")
-        subtitle.setWordWrap(True)
-        layout.addWidget(subtitle)
+            "at prediction time.")
 
         controls = QGridLayout()
         self.start = QComboBox()
@@ -501,7 +631,10 @@ class ModelComparisonTab(QWidget):
         controls.addWidget(self.start, 1, 0)
         controls.addWidget(self.duration, 1, 1)
         controls.addWidget(self.compare, 1, 2)
-        controls.setColumnStretch(3, 1)
+        self.export_button = QPushButton("Export CSV")
+        self.export_button.clicked.connect(self._export)
+        controls.addWidget(self.export_button, 1, 3)
+        controls.setColumnStretch(4, 1)
         layout.addLayout(controls)
 
         self.status = QLabel("Load SeoulBikeData.csv to compare models.")
@@ -544,7 +677,12 @@ class ModelComparisonTab(QWidget):
         else:
             self._update_dates()
 
+    def _export(self):
+        frame = None if self.result is None else self.result.hourly
+        export_csv(self, frame, "seoul_model_comparison_hourly.csv")
+
     def _reset_results(self):
+        self.result = None
         self.chart.plot(None)
         self.table.clearContents()
         self.table.hide()
@@ -588,7 +726,9 @@ class ModelComparisonTab(QWidget):
         if self.predictions is not None:
             self._show_result()
             return
-        self.worker = ComparisonWorker(self.data, self)
+        data = self.data
+        # fit_and_predict is looked up when the worker runs (the tests replace it).
+        self.worker = Worker(lambda progress: fit_and_predict(data, progress), self)
         self.worker.progress.connect(self.status.setText)
         self.worker.completed.connect(self._receive_predictions)
         self.worker.failed.connect(self._training_failed)
@@ -616,6 +756,7 @@ class ModelComparisonTab(QWidget):
 
     def _show_result(self):
         result = evaluate_interval(self.predictions, self.start.currentData(), self.duration.currentData())
+        self.result = result
         self.chart.plot(result.hourly)
         self.status.setText(
             f"Scored {result.scored_hours} of {len(result.hourly)} hours across all models. "
@@ -648,21 +789,302 @@ class ModelComparisonTab(QWidget):
         self.summary.show()
 
 
+class LineChart(FigureCanvasQTAgg):
+    """Simple hourly line chart used by the forecast (UC5) and the simulation (UC8)."""
+
+    COLORS = (ACCENT, "#fbbf24", "#61e1b5")
+
+    def __init__(self):
+        super().__init__(Figure(facecolor=SURFACE, layout="constrained"))
+        self.setMinimumHeight(335)
+        self.axes = self.figure.add_subplot(111)
+        self.plot(None)
+
+    def plot(self, frame: pd.DataFrame | None, columns=(), title=""):
+        ax = self.axes
+        ax.clear()
+        ax.set_facecolor(SURFACE)
+        ax.tick_params(colors=MUTED, labelsize=9)
+        for spine in ax.spines.values():
+            spine.set_color(BORDER)
+        ax.grid(color=GRID, alpha=0.7)
+        if frame is None:
+            ax.set_xticks([])
+            ax.set_yticks([])
+            self.draw_idle()
+            return
+        for column, color in zip(columns, self.COLORS):
+            ax.plot(frame.index, frame[column], label=column, color=color, linewidth=2)
+        ax.set_title(title, color=TEXT, fontsize=13, weight="bold")
+        ax.set_ylabel("Rentals per hour", color=MUTED)
+        ax.set_xlabel("Seoul local time", color=MUTED)
+        ax.set_ylim(bottom=0)
+        ax.yaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+        ax.xaxis.set_major_locator(mdates.HourLocator(interval=max(1, len(frame) // 12)))
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%d %b\n%H:%M"))
+        ax.legend(facecolor=SURFACE_ALT, edgecolor=BORDER, labelcolor=TEXT, fontsize=9)
+        self.draw_idle()
+
+
+class ForecastTab(QWidget):
+    """UC5: forecast future hourly demand from Open-Meteo forecast weather."""
+
+    def __init__(self):
+        super().__init__()
+        self.models = None
+        self.worker = None
+        self.table_data = None
+
+        layout = scroll_page(
+            self, "Future hourly rental forecast",
+            "Weather: Open-Meteo Forecast API (Asia/Seoul). Models are trained on the loaded CSV. "
+            "Each hour uses the previous hour's PREDICTION as its lagged rental input; no observed "
+            "future rentals exist. Public holidays are not known for future hours (assumed none).")
+
+        controls = QHBoxLayout()
+        self.horizon = QComboBox()
+        for hours in HORIZONS:
+            self.horizon.addItem(f"{hours} hours", hours)
+        self.model = QComboBox()
+        self.model.setMinimumWidth(220)
+        self.generate = QPushButton("Generate Forecast")
+        self.generate.clicked.connect(self._generate)
+        self.export_button = QPushButton("Export CSV")
+        self.export_button.clicked.connect(
+            lambda: export_csv(self, self.table_data, "seoul_future_forecast.csv"))
+        for widget in (QLabel("Horizon"), self.horizon, QLabel("Model"), self.model, self.generate):
+            controls.addWidget(widget)
+        controls.addStretch()
+        controls.addWidget(self.export_button)
+        layout.addLayout(controls)
+
+        self.status = QLabel("Load SeoulBikeData.csv first.")
+        self.status.setWordWrap(True)
+        self.status.setObjectName("CoverageDescription")
+        layout.addWidget(self.status)
+        self.chart = LineChart()
+        layout.addWidget(self.chart, 1)
+        self.table = make_table()
+        self.table.setMinimumHeight(300)
+        layout.addWidget(self.table)
+        self.set_models(None)
+
+    def set_models(self, models, message="Training forecast models…"):
+        self.models = models
+        self.model.clear()
+        if models is not None:
+            self.model.addItems(available_models(models))
+            self.status.setText("Choose a horizon and a model, then click Generate Forecast.")
+        else:
+            self.status.setText(message)
+        self.generate.setEnabled(models is not None and self.worker is None)
+
+    def _generate(self):
+        if self.models is None or self.worker is not None:
+            return
+        models, name, hours = self.models, self.model.currentText(), self.horizon.currentData()
+
+        def work(progress):
+            progress("Downloading the Open-Meteo weather forecast…")
+            weather = fetch_weather_forecast(hours)
+            progress(f"Running {name}…")
+            return future_forecast(models, name, weather)
+
+        self.worker = Worker(work, self)
+        self.worker.progress.connect(self.status.setText)
+        self.worker.completed.connect(self._show)
+        self.worker.failed.connect(self._failed)
+        self.worker.finished.connect(self._finished)
+        self.worker.finished.connect(self.worker.deleteLater)
+        self.generate.setEnabled(False)
+        self.worker.start()
+
+    @Slot(object)
+    def _show(self, result):
+        table, seed_note = result
+        self.table_data = table
+        name = table["Model"].iloc[0]
+        self.chart.plot(table, ["Predicted rentals / hour"],
+                        f"{name} — UNVALIDATED FUTURE ESTIMATE")
+        fill_table(self.table, table.drop(columns=["Model", "Status"]), "Time (KST)")
+        total = table["Predicted rentals / hour"].sum()
+        peak = table["Predicted rentals / hour"].idxmax()
+        self.status.setText(
+            f"Unvalidated future estimate, {len(table)} hours from {table.index[0]:%Y-%m-%d %H:%M}. "
+            f"Predicted total: {total:,.0f} rentals; busiest hour: {peak:%Y-%m-%d %H:%M}. {seed_note}")
+
+    @Slot(str)
+    def _failed(self, message):
+        # Show the error; never draw invented values.
+        self.table_data = None
+        self.chart.plot(None)
+        self.table.clear()
+        self.table.setRowCount(0)
+        self.status.setText(f"Forecast failed: {message}")
+
+    @Slot()
+    def _finished(self):
+        self.worker = None
+        self.generate.setEnabled(self.models is not None)
+
+
+class SimulationTab(QWidget):
+    """UC8: change the weather of a historical day and compare the two predictions."""
+
+    def __init__(self):
+        super().__init__()
+        self.data = None
+        self.models = None
+        self.weather = None
+        self.seed = (0.0, 0.0)
+        self.table_data = None
+
+        layout = scroll_page(
+            self, "Weather simulation (what-if)",
+            "Start from the recorded weather of a historical day. Change the daily average of a "
+            "weather value: every hour is shifted by the same amount, so the daily pattern stays. "
+            "Both runs start from the two observed hours before midnight and then use their own "
+            "predictions as lagged rentals.")
+
+        controls = QHBoxLayout()
+        self.day = QComboBox()
+        self.day.currentIndexChanged.connect(self._load_day)
+        self.model = QComboBox()
+        self.model.setMinimumWidth(220)
+        for widget in (QLabel("Day"), self.day, QLabel("Model"), self.model):
+            controls.addWidget(widget)
+        controls.addStretch()
+        layout.addLayout(controls)
+
+        grid = QGridLayout()
+        self.inputs = {}
+        self.recorded = {}
+        for row, (column, (label, low, high)) in enumerate(WEATHER_INPUTS.items()):
+            box = QDoubleSpinBox()
+            box.setRange(low, high)
+            box.setDecimals(1)
+            box.setSingleStep(1.0 if column != "Rain_next" else 0.5)
+            recorded = QLabel("—")
+            recorded.setObjectName("FieldLabel")
+            grid.addWidget(QLabel(label), row, 0)
+            grid.addWidget(box, row, 1)
+            grid.addWidget(recorded, row, 2)
+            self.inputs[column] = box
+            self.recorded[column] = recorded
+        grid.setColumnStretch(3, 1)
+        layout.addLayout(grid)
+
+        buttons = QHBoxLayout()
+        self.run_button = QPushButton("Run Simulation")
+        self.run_button.clicked.connect(self._run)
+        reset = QPushButton("Reset to recorded weather")
+        reset.clicked.connect(self._load_day)
+        self.export_button = QPushButton("Export CSV")
+        self.export_button.clicked.connect(
+            lambda: export_csv(self, self.table_data, "seoul_weather_simulation.csv"))
+        buttons.addWidget(self.run_button)
+        buttons.addWidget(reset)
+        buttons.addStretch()
+        buttons.addWidget(self.export_button)
+        layout.addLayout(buttons)
+
+        self.summary = SummaryPanel(("Original prediction (day)", "Modified prediction (day)",
+                                     "Difference", "Difference (%)"))
+        layout.addWidget(self.summary)
+        self.status = QLabel("Load SeoulBikeData.csv first.")
+        self.status.setWordWrap(True)
+        self.status.setObjectName("CoverageDescription")
+        layout.addWidget(self.status)
+        self.chart = LineChart()
+        layout.addWidget(self.chart, 1)
+        self.set_models(None)
+
+    def set_data(self, data):
+        self.data = data
+        self.day.blockSignals(True)
+        self.day.clear()
+        for day in simulation_days(data):
+            self.day.addItem(day.isoformat(), day)
+        self.day.setCurrentIndex(self.day.count() - 1)
+        self.day.blockSignals(False)
+        self._load_day()
+
+    def set_models(self, models, message="Training forecast models…"):
+        self.models = models
+        self.model.clear()
+        if models is not None:
+            self.model.addItems(available_models(models))
+            self.status.setText("Change the weather values and click Run Simulation.")
+        else:
+            self.status.setText(message)
+        self.run_button.setEnabled(models is not None and self.weather is not None)
+
+    def _load_day(self):
+        """Show the recorded daily averages of the selected day as default values."""
+        if self.data is None or self.day.currentData() is None:
+            self.weather = None
+            return
+        self.weather, d_t, d_t1 = day_weather(self.data, self.day.currentData())
+        self.seed = (d_t, d_t1)
+        for column, box in self.inputs.items():
+            average = self.weather[column].mean()
+            has_value = not pd.isna(average)  # cloud cover needs the Open-Meteo CSV
+            box.setEnabled(has_value)
+            box.setValue(average if has_value else 0.0)
+            self.recorded[column].setText(f"recorded average: {average:.1f}" if has_value
+                                          else "not available (cloud cover CSV not found)")
+        self.run_button.setEnabled(self.models is not None)
+
+    def _run(self):
+        if self.models is None or self.weather is None:
+            return
+        name = self.model.currentText()
+        new_averages = {column: box.value() for column, box in self.inputs.items() if box.isEnabled()}
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            table = run_simulation(self.models, name, self.weather, new_averages, *self.seed)
+        finally:
+            QApplication.restoreOverrideCursor()
+        original = table["Original prediction (rentals)"].sum()
+        modified = table["Modified prediction (rentals)"].sum()
+        difference = modified - original
+        percent = 100 * difference / original if original > 0 else float("nan")
+        self.summary.fields["Original prediction (day)"].setText(f"{original:,.0f}")
+        self.summary.fields["Modified prediction (day)"].setText(f"{modified:,.0f}")
+        self.summary.fields["Difference"].setText(f"{difference:+,.0f} rentals")
+        self.summary.fields["Difference (%)"].setText(f"{percent:+.1f} %")
+        self.chart.plot(table, ["Original prediction (rentals)", "Modified prediction (rentals)"],
+                        f"{name} — {self.day.currentText()}: recorded vs modified weather")
+        self.status.setText("Simulated estimate for planning; it is not an observation.")
+        self.table_data = table
+
+
 class MainWindow(QMainWindow):
     def __init__(self, data_path: str | Path | None = None):
         super().__init__()
         self.setWindowTitle("Seoul Bike Digital Twin")
         self.resize(1240, 810)
         self.setMinimumSize(820, 590)
+        self.model_worker = None  # trains the UC5/UC8 forecast models in the background
+
         self.tabs = QTabWidget()
         self.tabs.setObjectName("AppRoot")
         self.tabs.setDocumentMode(False)
         self.annual_tab = StatisticsTab("annual")
         self.monthly_tab = StatisticsTab("monthly")
+        self.weekly_tab = StatisticsTab("weekly")
+        self.seasonal_tab = StatisticsTab("seasonal")
+        self.forecast_tab = ForecastTab()
         self.comparison_tab = ModelComparisonTab()
-        self.tabs.addTab(self.annual_tab, "UC1 · Annual Statistics")
-        self.tabs.addTab(self.monthly_tab, "UC2 · Monthly Statistics")
+        self.simulation_tab = SimulationTab()
+        self.statistics_tabs = (self.annual_tab, self.monthly_tab, self.weekly_tab, self.seasonal_tab)
+        self.tabs.addTab(self.annual_tab, "UC1 · Annual")
+        self.tabs.addTab(self.monthly_tab, "UC2 · Monthly")
+        self.tabs.addTab(self.weekly_tab, "UC3 · Weekly")
+        self.tabs.addTab(self.seasonal_tab, "UC4 · Seasonal")
+        self.tabs.addTab(self.forecast_tab, "UC5 · Future Forecast")
         self.tabs.addTab(self.comparison_tab, "UC6 · Model Comparison")
+        self.tabs.addTab(self.simulation_tab, "UC8 · Weather Simulation")
         self.setCentralWidget(self.tabs)
 
         open_action = QAction("Open Seoul Bike CSV…", self)
@@ -677,6 +1099,10 @@ class MainWindow(QMainWindow):
         if path is not None:
             self.load_file(path)
 
+    def is_busy(self) -> bool:
+        workers = (self.comparison_tab.worker, self.forecast_tab.worker, self.model_worker)
+        return any(worker is not None for worker in workers)
+
     def open_file(self):
         filename, _ = QFileDialog.getOpenFileName(
             self, "Select Seoul Bike dataset", str(Path.home()), "CSV files (*.csv)"
@@ -685,22 +1111,62 @@ class MainWindow(QMainWindow):
             self.load_file(Path(filename))
 
     def load_file(self, path: Path):
-        if self.comparison_tab.worker is not None:
+        if self.is_busy():
+            self.statusBar().showMessage("Please wait until the running task finishes.")
             return
         try:
             data = load_bike_data(path)
-            self.annual_tab.set_data(data)
-            self.monthly_tab.set_data(data)
+            for tab in self.statistics_tabs:
+                tab.set_data(data)
         except (BikeDataError, ValueError, OSError) as exc:
             QMessageBox.critical(self, "Cannot load dataset", str(exc))
             self.statusBar().showMessage("Dataset load failed; previous data (if any) remain displayed.")
             return
         self.comparison_tab.set_data(data)
+
+        # Week 6 cloud cover (optional): Open-Meteo historical CSV next to the dataset.
+        cloud_path = find_default_dataset(path.resolve().parent, CLOUD_FILE)
+        if cloud_path is not None:
+            try:
+                data = add_cloud_cover(data, load_cloud_cover(cloud_path))
+            except (ValueError, OSError):
+                pass  # the cloud model is simply not offered
         self.statusBar().showMessage(f"Loaded: {path.resolve()}  |  {len(data):,} recorded hours")
+        self.start_model_training(data)
+
+    def start_model_training(self, data):
+        """Train the UC5/UC8 models on all rows; the tabs are enabled when it finishes."""
+        self.forecast_tab.set_models(None)
+        self.simulation_tab.set_models(None)
+        try:
+            self.simulation_tab.set_data(data)
+        except (KeyError, ValueError) as exc:
+            self.simulation_tab.set_models(None, f"Simulation unavailable: {exc}")
+            return
+        self.model_worker = Worker(lambda progress: train_forecast_models(data, progress), self)
+        self.model_worker.completed.connect(self._models_ready)
+        self.model_worker.failed.connect(self._models_failed)
+        self.model_worker.finished.connect(self._models_finished)
+        self.model_worker.finished.connect(self.model_worker.deleteLater)
+        self.model_worker.start()
+
+    @Slot(object)
+    def _models_ready(self, models):
+        self.forecast_tab.set_models(models)
+        self.simulation_tab.set_models(models)
+
+    @Slot(str)
+    def _models_failed(self, message):
+        self.forecast_tab.set_models(None, f"Forecast models unavailable: {message}")
+        self.simulation_tab.set_models(None, f"Forecast models unavailable: {message}")
+
+    @Slot()
+    def _models_finished(self):
+        self.model_worker = None
 
     def closeEvent(self, event):
-        if self.comparison_tab.worker is not None:
-            self.statusBar().showMessage("Models are training. You can close the app when training finishes.")
+        if self.is_busy():
+            self.statusBar().showMessage("A task is still running. You can close the app when it finishes.")
             event.ignore()
             return
         super().closeEvent(event)

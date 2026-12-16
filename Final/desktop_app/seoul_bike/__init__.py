@@ -1,1 +1,1 @@
-"""Seoul Bike desktop application: data and historical-statistics modules."""
+"""Seoul Bike Digital Twin desktop application: data, statistics, models and UI."""

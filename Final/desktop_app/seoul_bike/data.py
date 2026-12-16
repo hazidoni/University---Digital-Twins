@@ -11,14 +11,14 @@ class BikeDataError(ValueError):
     """The selected CSV cannot be used safely for historical statistics."""
 
 
-def find_default_dataset(app_dir: Path | None = None) -> Path | None:
-    """Find SeoulBikeData.csv for both repo checkouts and standalone ZIP users."""
+def find_default_dataset(app_dir: Path | None = None, filename: str = "SeoulBikeData.csv") -> Path | None:
+    """Find a data file (default SeoulBikeData.csv) in the app folder, the repo root or the cwd."""
     root = Path(app_dir or Path(__file__).resolve().parents[1]).resolve()
     candidates = (
-        root / "SeoulBikeData.csv",
-        root.parent / "SeoulBikeData.csv",
-        root.parent.parent / "SeoulBikeData.csv",
-        Path.cwd() / "SeoulBikeData.csv",
+        root / filename,
+        root.parent / filename,
+        root.parent.parent / filename,
+        Path.cwd() / filename,
     )
     for path in candidates:
         if path.is_file():

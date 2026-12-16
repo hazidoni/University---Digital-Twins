@@ -4,9 +4,16 @@
 
 ## Implemented
 
-- **UC1 Annual Rental Statistics:** Select full available period or a specific calendar year. Show total rentals, observed-hour mean, busiest month, and bar chart of observed monthly totals. Missing months are not drawn as zero. Displays period boundaries, counts and incomplete calendar-year coverage.
-- **UC2 Monthly Rental Statistics:** Select an available `YYYY-MM`. Show monthly total, observed-hour mean, busiest day, and chart of observed daily totals. Missing days are not represented as zero; recorded days/hours are displayed.
-- **UC6 Model Comparison:** Choose a start date and a 1-, 3- or 7-day evaluation interval. **Train & Compare Models** fits the models in a background worker. Hover over the chart for exact Seoul-local hours and rental counts. The table highlights the lowest MAE and RMSE, and the summary shows how the hybrid compares with its own baseline. Date and duration changes reuse the held-out predictions for the loaded file.
+All use cases of `Final/application_proposal.md` are implemented (one tab per use case, UC7 is a button on every tab):
+
+- **UC1 Annual Statistics:** full available period or one calendar year; total, mean per observed hour, busiest month and monthly bar chart. Missing months are not drawn as zero.
+- **UC2 Monthly Statistics:** one `YYYY-MM`; total, mean, busiest day and daily bar chart.
+- **UC3 Weekly Statistics:** one ISO week (Monday–Sunday); 7-day bar chart where days without observations are shown as "(no data)", not zero. Incomplete boundary weeks are marked.
+- **UC4 Seasonal Comparison:** total, average per observed hour and observed hours for Winter/Spring/Summer/Autumn (original `Seasons` column). The chart compares averages; the table shows all three values and highlights the highest-demand season.
+- **UC5 Future Forecast:** 24/48/72 hours, Open-Meteo Forecast API weather (temperature, humidity, precipitation, wind, cloud cover, `Asia/Seoul`). Models: Week 5 Calibrated, Week 6 Calibrated + Cloud, B1 Direct AI, B3 Hybrid AI, trained on all rows of the loaded CSV. The forecast is recursive: each hour's prediction is the lag input of the next hour. The first lags are the historical median rentals for those hours of the day (stated in the UI). Labeled **unvalidated future estimate**; an API error is shown as text and nothing is drawn.
+- **UC6 Model Comparison:** Week 5 Calibrated vs B1 Direct AI vs B3 Baseline vs B3 Hybrid AI on the 15–28 October 2018 holdout (see below).
+- **UC7 Export CSV:** every tab has an **Export CSV** button that saves the currently displayed result (statistics table, forecast table, hourly comparison, simulation table).
+- **UC8 Weather Simulation:** choose a historical operating day and a model. The recorded daily averages of temperature, humidity, rainfall, wind and cloud cover are shown; change them and click **Run Simulation**. Every hour is shifted by the same amount (daily pattern kept). Output: original and modified daily totals, difference in rentals and %, and a comparison chart.
 - **Load CSV:** File → Open Seoul Bike CSV… (`Ctrl+O`). The source file is never edited. Malformed files produce visible errors.
 
 ## Requirements
@@ -50,13 +57,15 @@ Final/desktop_app/
 ├── seoul_bike/
 │   ├── __init__.py
 │   ├── data.py                   # Dataset loading and validation
-│   ├── statistics.py             # Pure UC1 and UC2 aggregation functions
-│   ├── model_comparison.py       # UC6 training and held-out evaluation
+│   ├── statistics.py             # Pure UC1–UC4 aggregation functions
+│   ├── model_comparison.py       # UC6 training and held-out evaluation (models reused by UC5/UC8)
+│   ├── forecast.py               # UC5 Open-Meteo forecast and UC8 weather simulation
 │   └── ui.py                     # PySide6 tabs, controls, Matplotlib charts
 └── tests/
     ├── test_statistics.py
     ├── test_model_comparison.py
-    └── test_model_comparison_ui.py
+    ├── test_model_comparison_ui.py
+    └── test_forecast.py
 ```
 
 ## Run automated tests
@@ -66,11 +75,13 @@ python -m pip install pytest
 python -m pytest -q
 ```
 
-The UC6 tests use the repository CSV. The Qt integration test defaults to the offscreen platform so it can also run without a display.
+The UC5, UC6 and UC8 tests use the repository CSV (the Open-Meteo API is mocked in the tests). The Qt integration test defaults to the offscreen platform so it can also run without a display.
 
 ## Current limitations
 
 - UC6 uses the original Week 7 holdout. An alternate CSV needs rental history before the holdout, data within it, and the original temperature, humidity, rainfall, wind, holiday and operating-day columns.
-- UC3, UC4, UC5, UC7 and UC8 remain future use cases.
+- UC5 needs Internet access. Future public holidays are unknown and assumed to be normal days.
+- The Week 6 cloud model (and the cloud cover input of UC8) needs `open-meteo-37.57N126.96E27m.csv` (historical cloud cover, UTC) next to `SeoulBikeData.csv`; without it the other models still work.
+- The UC5/UC8 models are trained in the background after loading the CSV (a few seconds).
 - A chart summarizes only observations available in the CSV; it does not fill missing periods with invented values.
 - Daily and monthly total rental counts are raw totals; the mean rentals/hour is provided separately for fairer comparison of uneven observation coverage.

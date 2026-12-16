@@ -7,6 +7,7 @@ import pytest
 from seoul_bike.data import BikeDataError, load_bike_data, find_default_dataset
 from seoul_bike.statistics import (
     annual_selections, annual_statistics, monthly_selections, monthly_statistics,
+    seasonal_statistics, weekly_selections, weekly_statistics,
 )
 
 
@@ -92,3 +93,28 @@ def test_empty_file_and_no_month(bike_csv, tmp_path, data):
         load_bike_data(empty)
     with pytest.raises(ValueError, match="No observations"):
         monthly_statistics(data, "2019-01")
+
+
+def test_uc3_week_has_seven_days_and_missing_days_are_nan(data):
+    # 2018-01-03 is a Wednesday; its week is Mon 2018-01-01 .. Sun 2018-01-07.
+    result = weekly_statistics(data, "2018-01-03")
+    assert result.week_start == pd.Timestamp("2018-01-01")
+    assert len(result.daily_totals) == 7
+    assert result.daily_totals.iloc[0] == 50  # 20 + 30 on Monday
+    assert pd.isna(result.daily_totals.iloc[1])  # Tuesday has no data: missing, not 0
+    assert result.total_rentals == 120
+    assert result.busiest_day == "Wed 2018-01-03"
+    assert "INCOMPLETE" in result.coverage_note
+    assert [key for _, key in weekly_selections(data)] == ["2017-12-25", "2018-01-01", "2018-01-29"]
+
+
+def test_uc4_seasons_report_total_mean_and_count(data):
+    frame = data.copy()
+    frame["Seasons"] = ["Winter", "Winter", "Winter", "Spring", "Spring"]
+    table = seasonal_statistics(frame)
+    assert list(table.index) == ["Winter", "Spring"]
+    assert table.loc["Winter", "Total rentals"] == 60
+    assert table.loc["Winter", "Average rentals / hour"] == 20
+    assert table.loc["Spring", "Observed hours"] == 2
+    with pytest.raises(ValueError, match="Seasons"):
+        seasonal_statistics(data)

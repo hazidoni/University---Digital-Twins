@@ -36,7 +36,7 @@ def test_model_comparison_failure_retry_hover_and_date_changes(monkeypatch):
         raise RuntimeError("Simulated training failure")
 
     try:
-        assert window.tabs.tabText(2) == "UC6 · Model Comparison"
+        assert window.tabs.tabText(window.tabs.indexOf(tab)) == "UC6 · Model Comparison"
         totals = [
             stats.summary.fields["Total rentals"].text()
             for stats in (window.annual_tab, window.monthly_tab)
@@ -87,7 +87,8 @@ def test_model_comparison_failure_retry_hover_and_date_changes(monkeypatch):
             for stats in (window.annual_tab, window.monthly_tab)
         ]
     finally:
-        if tab.worker is not None:
-            tab.worker.wait()
-            app.processEvents()
+        for worker in (tab.worker, window.model_worker):
+            if worker is not None:
+                worker.wait()
+        app.processEvents()
         window.close()

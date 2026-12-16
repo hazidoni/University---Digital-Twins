@@ -1,4 +1,4 @@
-# Seoul Bike Digital Twin — az első desktop verzió indítása
+# Seoul Bike Digital Twin — az első desktop verzió indítása (Hungarian Instruction)
 
 ## Mit készítettünk el?
 
